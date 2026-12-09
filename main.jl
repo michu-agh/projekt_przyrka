@@ -5,16 +5,19 @@ function visualize(T, T_s, t)
 # Połączenie temperatury gruntu i atmosfery
     temperatures = vcat(T_s, T) .- 273.15
 
+    hour=mod(t/3600,24)
+    day=floor(Int, t/86400)+1
+
     M = repeat(reshape(temperatures, :, 1), 1, 20)
 
     p = heatmap(
         1:20,
         0:length(T),
         M,
-        title = "Time: $(round(t/3600, digits=2)) h",
+        title = "Day $day, hour: $(round(hour, digits=2)) h",
         ylabel = "Layer (0 = ground)",
         colorbar_title = "Temperature [°C]",
-        clims = (15, 80),
+        clims = (-10, 80),
         c = :turbo,
         xticks = false,
         size = (450, 750),
@@ -30,7 +33,7 @@ end
 
 function main()
 #---Parametry fizyczne---
-I=800.0 #natężenie promieniowania słonecznego [W/m^2]
+I_max=800.0 #natężenie promieniowania słonecznego [W/m^2]
 A=0.2 #albedo
 sigma=5.67e-8 #stała Stefana-Boltzmanna [W/m^2K^4]
 epsilon=0.90 #emisyjność powierzchni ziemii
@@ -53,7 +56,7 @@ dz=L/N #grubość warstwy atmosfery [m]
 T0=293.15 #temperatura początkowa [K]
 
 dt=1.0 #krok czasowy [s]
-t_max=6*3600.0 #czas symulacji [s]
+t_max=6*86400.0 #czas symulacji [s]
 steps=Int(t_max/dt) #liczba kroków czasowych
 
 
@@ -64,10 +67,8 @@ T_new=copy(T) #Tablica do przechowywania nowych wartości temperatury [K]
 T_s=T0 #temperatura powierzchni ziemii [K]
 T_s_new=T_s #nowa wartość temperatury powierzchni ziemii [K]
 
-
-Q_solar=(1-A)*I #energia pochłonięta przez powierzchnię [W/m^2]
 epsilon_atm=1-exp(-kappa*dz)
-
+I(t)=I_max*(1-A)*max(sin(2pi*(t-21600)/86400), 0.0) #natężenie promieniowania słonecznego [W/m^2]
 
 C_s=rho_s*c_s*d_s #pojemność cieplna powierzchni ziemii [J/m^2K]
 alpha=lambda/(rho*cp) #współczynnik dyfuzji ciepła powietrza [m^2/s]
@@ -78,7 +79,7 @@ C_atm=rho*cp*dz #pojemność cieplna warstwy atmosfery [J/m^2K]
 
 F_up=zeros(N+1) #strumień ciepła w górę [W/m^2]
 F_down=zeros(N+1) #strumień ciepła w dół [W/m^2]
-q=zeros(N+1) #Ciepło w atmosferze [W/m^3]
+q=zeros(N+1) #Ciepło w atmosferze [W/m^2]
 
 F_down[end]=300.0
 
@@ -109,9 +110,9 @@ for n in 1:steps
     for i in 1:(N-1)
         q[i+1]=-rho*cp*K*(T[i+1]-T[i])/dz
     end
-
+    t=(n-1)*dt
     q[end]=0.0
-    T_s_new=T_s+(Q_solar+F_down[1]-F_up[1]-H)*dt/C_s
+    T_s_new=T_s+(I(t)+F_down[1]-F_up[1]-H)*dt/C_s
 
     for i in 1:N
         R=epsilon_atm*(F_up[i]+F_down[i+1]-2*sigma*T[i]^4)
