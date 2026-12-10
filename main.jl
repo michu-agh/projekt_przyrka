@@ -1,4 +1,6 @@
 using Plots
+using SparseArrays
+using LinearAlgebra
 
 
 function visualize(T, T_s, t)
@@ -27,11 +29,107 @@ function visualize(T, T_s, t)
 
 end
 
+function pressure_solver(Nz, Nx, dx, dz)
+    N=Nz*Nx
+    A=spzeros(N, N)
+    for j in 1:Nx, i in 1:Nz
+        k=i+(j-1)*Nz
 
+        for (di, dj, c) in ((-1, 0, 1/dz^2), (1, 0, 1/dz^2), (0, -1, 1/dx^2), (0, 1, 1/dx^2))
+            ii=i+di
+            jj=j+dj
+            if 1<=ii<=Nz && 1<=jj<=Nx
+                l=ii+(jj-1)*Nz
+                A[k,k]+=c
+                A[k,l]-=c
+            end
+        end
+    end
 
+    return cholesky(Symmetric(A[2:end, 2:end]))
+end
+
+function wind(v, left, center, right, d)
+    if v>=0
+        return (center-left)/d
+    else
+        return (right-center)/d
+    end
+end
+
+function laplasjan(center, left, right, bottom, top, dx, dz)
+    return (right-2*center+left)/dx^2+(top-2*center+bottom)/dz^2
+end
+
+function flow!(u, w, p, u_new, w_new, T, rho, nu, g, beta, T0, dx, dz, dt, solver)
+    Nz, Nx=size(T)
+    for j in 2:Nx, i in 1:Nz
+        ul=u[i,j-1]
+        ur=u[i,j+1]
+        ub=u[max(i-1,1),j]
+        ut=u[min(i+1,Nz),j]
+
+        uc=u[i,j]
+        wc=(w[i,j-1]+w[i+1,j-1]+w[i,j]+w[i+1,j])/4
+
+        advection=uc*wind(uc, ul, uc, ur, dx)+wc*wind(wc, ub, uc, ut, dz)
+
+        diffusion=nu*laplasjan(uc, ul, ur, ub, ut, dx, dz)
+
+        u_new[i,j]=uc+dt*(-advection+diffusion)
+    end
+
+    for j in 1:Nx, i in 2:Nz
+        wl=w[i,max(j-1,1)]
+        wr=w[i,min(j+1,Nx)]
+        wb=w[i-1,j]
+        wt=w[i+1,j]
+
+        wc=w[i,j]
+        uc=(u[i-1,j]+u[i-1,j+1]+u[i,j]+u[i,j+1])/4
+
+        advection=uc*wind(uc, wl, wc, wr, dx)+wc*wind(wc, wb, wc, wt, dz)
+
+        diffusion=nu*laplasjan(wc, wl, wr, wb, wt, dx, dz)
+
+        T_face=(T[i-1,j]+T[i,j])/2
+        buoyancy=g*beta*(T_face-T0)
+
+        w_new[i,j]=wc+dt*(-advection+diffusion+buoyancy)
+    end
+
+    #---warunki brzegowe---
+    u_new[:,1].=0.0
+    u_new[:,end].=0.0
+    w_new[1,:].=0.0
+    w_new[end,:].=0.0
+
+    rhs=zeros(Nz, Nx)
+
+    for j in 1:Nx, i in 1:Nz
+        divergence=(u_new[i,j+1]-u_new[i,j])/dx+(w_new[i+1,j]-w_new[i,j])/dz
+        rhs[i, j]=-rho/dt * divergence
+    end
+
+    p[1]=0.0
+    p[2:end].=solver\rhs[2:end]
+
+    u.=u_new
+    w.=w_new
+
+    for j in 2:Nx, i in 1:Nz
+        u[i,j]-=dt/rho*(p[i,j]-p[i,j-1])/dx
+    end
+
+    for j in 1:Nx, i in 2:Nz
+        w[i,j]-=dt/rho*(p[i,j]-p[i-1,j])/dz
+    end
+
+end
 
 function main()
 #---Parametry fizyczne i warunki symulacji---
+g=9.81 #przyspieszenie ziemskie [m/s^2]
 I_max=800.0 #natężenie promieniowania słonecznego [W/m^2]
 sigma=5.67e-8 #stała Stefana-Boltzmanna [W/m^2K^4]
 h=10.0 #współczynnik wymiany ciepła [W/m^2K]
@@ -39,6 +137,7 @@ rho=1.2 #gęstość powietrza [kg/m^3]
 cp=1005.0 #pojemność cieplna powietrza [J/kgK]
 lambda=0.025 #współczynnik przewodzenia ciepła powietrza [W/mK]
 K_turb=0.1 #współczynnik turbulencji [m^2/s]
+T0=293.15 #temperatura początkowa [K]
 kappa=0.005
 
 
@@ -49,16 +148,25 @@ Nx=50 #liczba kolumn atmosfery
 dz=Lz/Nz #grubość wiersza atmosfery [m]
 dx=Lx/Nx #grubość kolumny atmosfery [m]
 
+u=zeros(Nz, Nx+1) #prędkość w osi x [m/s]
+w=zeros(Nz+1, Nx) #prędkość w osi z [m/s]
+p=zeros(Nz,Nx) #Różnice ciśnień [Pa]
+
+u_new=copy(u)
+w_new=copy(w)
+
+
 rho_s=fill(1600.0, Nx) #gęstość powierzchni ziemii [kg/m^3]
 c_s=fill(800.0, Nx) #Współczynnik pojemności cieplnej powierzchni ziemii [J/kgK]
 d_s=fill(0.1, Nx) #efektywna grubość ogrzewanej warstwy powierzchni ziemii [m]
 A=fill(0.2, Nx) #albedo
 epsilon=fill(0.90, Nx) #emisyjność powierzchni ziemii
+beta=1.0/T0 #współczynnik rozszerzalności cieplnej powietrza [1/K]
+nu=0.1 #efektywna lepkość powietrza [m^2/s] - umownie przyjmujemy 
 
-T0=293.15 #temperatura początkowa [K]
-
-dt=1.0 #krok czasowy [s]
-t_max=86400.0 #czas symulacji [s]
+dt=0.1 #krok czasowy [s]
+t_max=20*3600 #czas symulacji [s]
+t_start=7*3600 #czas rozpoczęcia symulacji [s]
 steps=Int(t_max/dt) #liczba kroków czasowych
 
 water=18:33 #Położenie zbiornika z wodą
@@ -98,12 +206,27 @@ if r>0.5
         error("Unstable simulation. Reduce dt or increase dz.")
 end
 #---stan startowy---
-visualize(T, T_s, 0.0)
+visualize(T, T_s, t_start)
 
 #---pętla symulacji---
 
+solver=pressure_solver(Nz, Nx, dx, dz)
+
 for n in 1:steps
-    t=(n-1)*dt
+    flow!(u, w, p, u_new, w_new, T, rho, nu, g, beta, T0, dx, dz, dt, solver)
+    
+    CFL = dt*(maximum(abs,u)/dx +
+          maximum(abs,w)/dz)
+
+    D = 2*dt*max(K,nu)*(1/dx^2+1/dz^2)
+
+    B = h*dt/(rho*cp*dz)
+
+    if CFL+D+B > 0.9
+        error("Unstable simulation. Reduce dt.")
+    end
+
+    t=t_start+(n-1)*dt
     Q_solar=(1 .-A).*I(t)
     for i in Nz:-1:1, j in 1:Nx
         F_down[i, j]=(1-epsilon_atm)*F_down[i+1, j]+epsilon_atm*sigma*T[i, j]^4
@@ -117,20 +240,24 @@ for n in 1:steps
 
     H=h*(T_s.-T[1, :])
     qz[1, :].=H
-
-    for i in 1:(Nz-1), j in 1:Nx
-        qz[i+1, j]=-rho*cp*K*(T[i+1, j]-T[i, j])/dz
-    end
-
-    for i in 1:Nz, j in 1:(Nx-1)
-        qx[i, j+1]=-rho*cp*K*(T[i, j+1]-T[i, j])/dx
-    end
   
     qz[end, :].=0.0
     qx[:, 1].=0.0
     qx[:, end].=0.0
 
     T_s_new.=T_s.+(Q_solar.+F_down[1, :].-F_up[1, :].-H).*dt./C_s
+
+    for j in 1:(Nx-1), i in 1:Nz
+        velocity=u[i,j+1]
+        T_face=velocity>=0 ? T[i,j] : T[i,j+1]
+        qx[i,j+1]=-rho*cp*K*(T[i,j+1]-T[i,j])/dx+rho*cp*velocity*(T_face-T0)
+    end
+    
+    for j in 1:Nx, i in 1:(Nz-1)
+        velocity=w[i+1,j]
+        T_face=velocity>=0 ? T[i,j] : T[i+1,j]
+        qz[i+1,j]=-rho*cp*K*(T[i+1,j]-T[i,j])/dz+rho*cp*velocity*(T_face-T0)
+    end
 
     for i in 1:Nz, j in 1:Nx
         R=epsilon_atm*(F_up[i, j]+F_down[i+1, j]-2*sigma*T[i, j]^4)
@@ -146,7 +273,9 @@ for n in 1:steps
     T_s, T_s_new=T_s_new, T_s
 
     if n%120==0
-        visualize(T, T_s, n*dt)
+        visualize(T, T_s, t_start+n*dt)
+        println("Max u: ", maximum(abs,u), " m/s")
+        println("Max w: ", maximum(abs,w), " m/s")
         sleep(0.05)
     end
 end
